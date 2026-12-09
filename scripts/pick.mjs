@@ -5,14 +5,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import {
+  SKILL_ROOT, DEFAULT_TASK_FILE,
   loadState, markNode, nodeStatus, shouldSkip, skipNode,
   preReview, postReview, writeJson, readJson, listParam, finalDigest,
 } from "./common.mjs";
 
-const SKILL_ROOT = "C:/Users/kevin/.workbuddy/skills/douyin-auto-launch";
-
-// 从状态目录读 N0 写入的参数
-const taskFile = process.env.DA_TASK || "C:/Users/kevin/.workbuddy/skills/douyin-auto-launch/state/_current.json";
+// 从状态目录读 N0 写入的参数（路径自动取脚本所在目录）
+const taskFile = process.env.DA_TASK || DEFAULT_TASK_FILE;
 const task = JSON.parse(fs.readFileSync(taskFile, "utf8"));
 const { date, account, skill_root = SKILL_ROOT } = task;
 const target = task.target_count || 10;

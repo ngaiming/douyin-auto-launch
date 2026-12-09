@@ -31,7 +31,7 @@ description: 参数化的抖音选品—素材下载—千川投放全自动流�
 | `step` | 否 | `all` | `all` / `capture` / `fetch` / `create` / `publish` |
 | `skip_nodes` | 否 | — | 逗号分隔，如 `N1,N4` |
 | `dry_run` | 否 | false | 只记参数不执行 |
-| `skill_root` | 否 | 本目录 | skill 根目录 |
+| `skill_root` | 否 | 自动推导 | skill 根目录（默认从脚本所在目录推导，一般无需填） |
 
 选品规则文件（JSON）示例结构：
 
@@ -60,15 +60,20 @@ description: 参数化的抖音选品—素材下载—千川投放全自动流�
 
 运行方式（ego-browser 环境）：
 
+`<SKILL_ROOT>` 指 skill 安装目录（脚本会自动从自身位置推导，无需在代码里写死）。
+
 ```bash
 # 全流程
-ego-browser nodejs -e "await import('file:///C:/Users/kevin/.workbuddy/skills/douyin-auto-launch/scripts/pick.mjs')"
-ego-browser nodejs -e "await import('file:///C:/Users/kevin/.workbuddy/skills/douyin-auto-launch/scripts/download.mjs')"
-ego-browser nodejs -e "await import('file:///C:/Users/kevin/.workbuddy/skills/douyin-auto-launch/scripts/create.mjs')"
+ego-browser nodejs -e "await import('file:///<SKILL_ROOT>/scripts/pick.mjs')"
+ego-browser nodejs -e "await import('file:///<SKILL_ROOT>/scripts/download.mjs')"
+ego-browser nodejs -e "await import('file:///<SKILL_ROOT>/scripts/create.mjs')"
 
 # 下载分两步（直链有时效，建议拆开）
 # task.step = "capture" 抓直链；task.step = "fetch" 下载落盘
 ```
+
+> 任务文件默认读 `<SKILL_ROOT>/state/_current.json`，也可用环境变量 `DA_TASK` 指定其他路径。
+> `skill_root` 参数可覆盖推导出的根目录（一般不需要）。
 
 ## 关键逻辑
 

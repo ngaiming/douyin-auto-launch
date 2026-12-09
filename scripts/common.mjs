@@ -4,6 +4,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+
+// 自动定位：脚本在 <skill_root>/scripts/ 下，skill 根目录为其父目录
+export const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+export const SKILL_ROOT = path.dirname(SCRIPT_DIR);
+export const DEFAULT_TASK_FILE = path.join(SKILL_ROOT, "state", "_current.json");
 
 export const NODE_IDS = ["N0", "N1", "N2", "N3", "N4", "N5"];
 

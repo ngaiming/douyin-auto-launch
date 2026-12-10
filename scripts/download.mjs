@@ -129,6 +129,11 @@ if (step === "all" || step === "capture") {
       continue;
     }
 
+    // 抓包重试：偶发「进错行/页面没渲染完」会抓到 0 条，自愈重试最多 3 次。
+    // 这样不必人工诊断+补跑，偶发失败多花 10-20 秒而非 3 分钟。
+    let items = [];
+    const MAX_ATTEMPT = Number(task.capture_retry) || 3;
+    for (let attempt = 1; attempt <= MAX_ATTEMPT; attempt++) {
     // 从选品车点商品标题进入详情页：裸拼 URL 只渲染「带货数据」，
     // 带货内容不发 pack_detail；从选品车进入才会渲染带货内容（实测稳定）。
     await page.goto("https://buyin.jinritemai.com/dashboard/merch-picking-cart", { timeout: 70000, waitUntil: "domcontentloaded" });
@@ -156,7 +161,7 @@ if (step === "all" || step === "capture") {
       if (cartPos) { kwUsed = k; break; }
     }
     if (!cartPos) {
-      issues.push({ node: "N2", product_id: pid, code: "NO_CART_ROW", detail: "选品车未找到商品行：" + kw });
+      issues.push({ node: "N2", product_id: pid, code: "NO_CART_ROW", detail: "选品车未找到商品行：" + keys.join("/") });
       continue;
     }
     const beforeTabs = (await space.pages()).length;
@@ -269,7 +274,7 @@ if (step === "all" || step === "capture") {
 
     // 默认排序即销量最高。判断"够不够"时留出去重/失败的缓冲：
     // 候选里常有内容重复的（hash 去重）和超时失败的，只按 topN 判断会最后凑不满。
-    let items = await parseItems();
+    items = await parseItems();
     let pageNo = 1;
     const needCandidates = topN + 4; // 缓冲 4 条，覆盖去重与超时损耗
     const maxPage = Math.min(meta.maxPage || 1, 12);
@@ -288,6 +293,16 @@ if (step === "all" || step === "capture") {
       const capBefore = await page.evaluate(() => (window.__cap || []).length);
       await waitUntil(() => page.evaluate((n) => (window.__cap || []).length > n, capBefore), 10000);
       items = await parseItems();
+    }
+
+    // 一条有效直链都没抓到 = 这次抓包失败，换一次重试（重新进选品车→详情页）
+    if (items.some((x) => x.url)) break;
+    if (attempt < MAX_ATTEMPT) {
+      console.log(`RETRY capture ${pid} attempt ${attempt}/${MAX_ATTEMPT}: 0 items`);
+      try { if (page !== opened.page) await page.close(); } catch (e) {}
+      page = opened.page;
+      await page.waitForTimeout(1200);
+    }
     }
 
     // 排序：按 rank_by 主键降序，其余键依次做次序

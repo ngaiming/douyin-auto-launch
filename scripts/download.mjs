@@ -51,7 +51,8 @@ if (step === "all" || step === "capture") {
   }
 
   const opened = await openSpace(task, "auto-launch capture");
-  const { space, page } = opened;
+  const { space } = opened;
+  let page = opened.page; // 商品详情页指针：每个品会从选品车点开新标签页，然后改指向它
 
   const outDir = path.join(state.dir, "materials");
   fs.mkdirSync(outDir, { recursive: true });
@@ -118,13 +119,41 @@ if (step === "all" || step === "capture") {
       continue;
     }
 
-    await page.goto(detailUrlOf(du.shortId), { timeout: 70000 });
+    // 从选品车点商品标题进入详情页：裸拼 URL 只渲染「带货数据」，
+    // 带货内容不发 pack_detail；从选品车进入才会渲染带货内容（实测稳定）。
+    await page.goto("https://buyin.jinritemai.com/dashboard/merch-picking-cart", { timeout: 70000, waitUntil: "domcontentloaded" });
     await page.waitForTimeout(8000);
+    const kw = String(prod.product_name || prod.raw || "").replace(/\s+/g, "").slice(0, 8);
+    const cartPos = await page.evaluate((k) => {
+      const tr = [...document.querySelectorAll("tr")].find((x) => (x.innerText || "").replace(/\s+/g, "").includes(k));
+      if (!tr) return null;
+      const el = [...tr.querySelectorAll("div,span,a")].find((e) => (e.innerText || "").trim().length > 12);
+      if (!el) return null;
+      el.scrollIntoView({ block: "center" });
+      const b = el.getBoundingClientRect();
+      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
+    }, kw);
+    if (!cartPos) {
+      issues.push({ node: "N2", product_id: pid, code: "NO_CART_ROW", detail: "选品车未找到商品行：" + kw });
+      continue;
+    }
+    const beforeTabs = (await space.pages()).length;
+    await page.mouse.click(cartPos.x, cartPos.y);
+    await page.waitForTimeout(6000);
+    const tabs = await space.pages();
+    if (tabs.length > beforeTabs) {
+      if (page !== opened.page) { try { await page.close(); } catch (e) {} }
+      page = tabs[tabs.length - 1]; // 切到新开的详情页
+    }
+    // 关掉之前遗留的详情标签，只留选品车 + 当前详情，避免标签越来越多
+    const allTabs = await space.pages();
+    for (let i = 1; i < allTabs.length - 1; i++) { try { await allTabs[i].close(); } catch (e) {} }
 
-    // 装 hook（导航后）
-    await page.evaluate(() => {
-      if (window.__capHooked) { window.__cap = []; return; }
-      window.__capHooked = true;
+    // 装 hook（在详情页上），__capHooked 跨 reload 保留
+    await page.evaluate((token) => {
+      // 每个标签页强制重装：__capHooked 用 token 区分，避免跨标签页残留导致新页没装 hook
+      if (window.__capHooked === token) { window.__cap = []; return; }
+      window.__capHooked = token;
       window.__cap = [];
       const KEY = /pack_detail/i;
       const oo = XMLHttpRequest.prototype.open, os = XMLHttpRequest.prototype.send;
@@ -141,7 +170,10 @@ if (step === "all" || step === "capture") {
           return r;
         });
       };
-    });
+    }, String(pid) + "_" + Date.now());
+
+    // 不 reload：从选品车点进的新页，点 tab 会重新发 pack_detail（已验证）。
+    // reload 反而会让页面回到「带货数据」默认视图，抓不到带货内容。
 
     // 切「带货数据」再切「带货内容」触发请求
     const clickByText = (txt) => page.evaluate((t) => {

@@ -132,18 +132,29 @@ if (step === "all" || step === "capture") {
     // 从选品车点商品标题进入详情页：裸拼 URL 只渲染「带货数据」，
     // 带货内容不发 pack_detail；从选品车进入才会渲染带货内容（实测稳定）。
     await page.goto("https://buyin.jinritemai.com/dashboard/merch-picking-cart", { timeout: 70000, waitUntil: "domcontentloaded" });
-    // 等选品车表格行渲染出来（原来死等 8 秒）
-    await waitUntil(() => page.evaluate(() => document.querySelectorAll("tr").length > 1), 20000);
-    const kw = String(prod.product_name || prod.raw || "").replace(/\s+/g, "").slice(0, 8);
-    const cartPos = await page.evaluate((k) => {
-      const tr = [...document.querySelectorAll("tr")].find((x) => (x.innerText || "").replace(/\s+/g, "").includes(k));
-      if (!tr) return null;
-      const el = [...tr.querySelectorAll("div,span,a")].find((e) => (e.innerText || "").trim().length > 12);
-      if (!el) return null;
-      el.scrollIntoView({ block: "center" });
-      const b = el.getBoundingClientRect();
-      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
-    }, kw);
+    const nameRaw = String(prod.product_name || prod.raw || "").replace(/\s+/g, "");
+    // 关键词逐级降级：8 位最精确，万一名称有字符差异可用 5/3 位兜底
+    const keys = [nameRaw.slice(0, 8), nameRaw.slice(0, 5), nameRaw.slice(0, 3)].filter((x) => x.length >= 3);
+    // 关键：必须等「目标商品行」出现，而不是「有任意行」——
+    // 只等 tr.length>1 会在行内容还没渲染时点到别的商品，抓到空数据。
+    await waitUntil(() => page.evaluate((ks) => {
+      const txt = [...document.querySelectorAll("tr")].map((x) => (x.innerText || "").replace(/\s+/g, "")).join("|");
+      return ks.some((k) => txt.includes(k));
+    }, keys), 25000);
+    let cartPos = null;
+    let kwUsed = keys[0];
+    for (const k of keys) {
+      cartPos = await page.evaluate((kk) => {
+        const tr = [...document.querySelectorAll("tr")].find((x) => (x.innerText || "").replace(/\s+/g, "").includes(kk));
+        if (!tr) return null;
+        const el = [...tr.querySelectorAll("div,span,a")].find((e) => (e.innerText || "").trim().length > 12);
+        if (!el) return null;
+        el.scrollIntoView({ block: "center" });
+        const b = el.getBoundingClientRect();
+        return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
+      }, k);
+      if (cartPos) { kwUsed = k; break; }
+    }
     if (!cartPos) {
       issues.push({ node: "N2", product_id: pid, code: "NO_CART_ROW", detail: "选品车未找到商品行：" + kw });
       continue;

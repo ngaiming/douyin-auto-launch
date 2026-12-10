@@ -75,10 +75,30 @@ export async function openSpace(task, spaceName) {
   const fn = globalThis.taskSpace;
   if (!fn) return null;
   const name = spaceName + " " + String(task.account);
-  const space = task.profile_id ? await fn(name, { profileId: task.profile_id }) : await fn(name);
+  const create = async () => (task.profile_id ? await fn(name, { profileId: task.profile_id }) : await fn(name));
+
+  let space;
+  try {
+    space = await create();
+  } catch (e) {
+    if (!/already exists/i.test(String(e.message || e))) throw e;
+    // 同名空间残留（上一轮中断留下）：先尝试关掉，名字仍被占用就退回带时间戳的新空间。
+    // 必须新建空间，profileId 才会生效——复用旧空间会破坏账号隔离。
+    try {
+      const all = await listTaskSpaces();
+      const hit = all.find((s) => s.name === name);
+      if (hit && hit.ownership !== "user") {
+        const old = await fn(hit.id);
+        await old.finish({ keep: [] });
+      }
+    } catch (e2) {}
+    const altName = name + " " + Date.now();
+    space = task.profile_id ? await fn(altName, { profileId: task.profile_id }) : await fn(altName);
+  }
+
   const pages = await space.pages();
   for (let i = pages.length - 1; i >= 1; i--) { try { await pages[i].close(); } catch (e) {} }
-  return { space, page: pages[0] };
+  return { space, page: (await space.pages())[0] };
 }
 
 export function readJson(file, fallback = null) {

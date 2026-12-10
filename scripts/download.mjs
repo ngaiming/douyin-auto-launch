@@ -275,29 +275,46 @@ if (step === "all" || step === "fetch") {
     const dir = path.join(root, safeName(data.product_name || prod.product_name || pid));
     fs.mkdirSync(dir, { recursive: true });
 
+    // 并发下载：视频单个 20-40MB，串行太慢；按批次并发，仍按 rank 顺序落盘与命名
+    const CONC = Math.max(1, Number(task.download_concurrency) || 4);
     const okItems = [];
-    for (const item of data.items) {
-      if (okItems.length >= topN) break;
-      try {
-        const res = await fetch(item.url, { headers: { "user-agent": UA, referer: "https://www.douyin.com/" }, redirect: "follow" });
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        const buf = Buffer.from(await res.arrayBuffer());
-        if (buf.length < 10240) throw new Error("too small " + buf.length);
-        const hash = crypto.createHash("sha1").update(buf).digest("hex");
-        if (okItems.some((x) => x.hash === hash)) continue; // 内容重复跳过（标题相同不算）
+    const hashes = new Set();
+    const queue = data.items.slice();
+    while (okItems.length < topN && queue.length) {
+      const batch = queue.splice(0, CONC);
+      const results = await Promise.all(
+        batch.map(async (item) => {
+          try {
+            const res = await fetch(item.url, { headers: { "user-agent": UA, referer: "https://www.douyin.com/" }, redirect: "follow" });
+            if (!res.ok) throw new Error("HTTP " + res.status);
+            const buf = Buffer.from(await res.arrayBuffer());
+            if (buf.length < 10240) throw new Error("too small " + buf.length);
+            const hash = crypto.createHash("sha1").update(buf).digest("hex");
+            return { item, buf, hash };
+          } catch (e) {
+            return { item, err: String(e.message || e).slice(0, 80) };
+          }
+        })
+      );
+      for (const r of results) {
+        if (okItems.length >= topN) break;
+        if (r.err) {
+          issues.push({ node: "N2", product_id: pid, code: "DOWNLOAD_FAIL", content_id: r.item.content_id, detail: r.err });
+          continue;
+        }
+        if (hashes.has(r.hash)) continue; // 内容重复跳过（标题相同不算）
         const rank = String(okItems.length + 1).padStart(2, "0");
         // 文件名前缀跟随实际排序依据，避免「按销量排、却叫销售额」的文不对题
         const tag =
-          rankBy === "sales_amount" ? "销售额" + (item.sales_amount || "na")
-          : rankBy === "play_count" ? "播放" + (item.play_count || 0)
-          : "销量" + (item.sales || "na");
-        const fileName = `${rank}_${tag}_${safeName(item.author).slice(0, 12)}_${item.content_id}.mp4`;
+          rankBy === "sales_amount" ? "销售额" + (r.item.sales_amount || "na")
+          : rankBy === "play_count" ? "播放" + (r.item.play_count || 0)
+          : "销量" + (r.item.sales || "na");
+        const fileName = `${rank}_${tag}_${safeName(r.item.author).slice(0, 12)}_${r.item.content_id}.mp4`;
         const fp = path.join(dir, fileName);
-        fs.writeFileSync(fp, buf);
-        okItems.push({ ...item, rank: okItems.length + 1, hash, local_path: fp, bytes: buf.length });
+        fs.writeFileSync(fp, r.buf);
+        hashes.add(r.hash);
+        okItems.push({ ...r.item, rank: okItems.length + 1, hash: r.hash, local_path: fp, bytes: r.buf.length });
         total++;
-      } catch (e) {
-        issues.push({ node: "N2", product_id: pid, code: "DOWNLOAD_FAIL", content_id: item.content_id, detail: String(e.message || e).slice(0, 80) });
       }
     }
 

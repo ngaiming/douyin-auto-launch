@@ -97,6 +97,17 @@ const isListView = () =>
 
 // 切到列表视图：列表区右上有一个 .index_module__switch-pick-type 容器，
 // 里面两个 svg —— 第一个九宫格（卡片视图），最后一个三条横线（列表视图）。
+// 等页面出内容（出现「加选品车」即视为列表就绪），取代死等固定秒数
+async function waitReady(timeout = 20000) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeout) {
+    const ok = await page.evaluate(() => /加选品车/.test(document.body.innerText || ""));
+    if (ok) return true;
+    await page.waitForTimeout(300);
+  }
+  return false;
+}
+
 // 必须点图标本身，点容器没反应。
 async function ensureListView() {
   if (await isListView()) return true;
@@ -111,13 +122,18 @@ async function ensureListView() {
   });
   if (!pos) return false;
   await page.mouse.click(pos.x, pos.y);
-  await page.waitForTimeout(5000);
-  return await isListView();
+  // 等表头真出现（通常 1-2 秒），不再死等 5 秒
+  const t0 = Date.now();
+  while (Date.now() - t0 < 12000) {
+    if (await isListView()) return true;
+    await page.waitForTimeout(300);
+  }
+  return false;
 }
 
 // 打开选品广场 → 切列表视图
 await page.goto("https://buyin.jinritemai.com/dashboard/merch-picking-library");
-await page.waitForTimeout(9000);
+await waitReady();
 await dismissPopup();
 
 const issues = [];
@@ -336,9 +352,22 @@ for (const p of picked) {
     continue;
   }
   await page.mouse.click(pos.x, pos.y);
-  await page.waitForTimeout(3500);
+  // 等新标签页出来且地址栏带上 id=（通常 1-2 秒），不再死等 3.5 秒
+  const tClick = Date.now();
+  let dp = null;
+  while (Date.now() - tClick < 10000) {
+    const ps = await space.pages();
+    if (ps.length > before) {
+      dp = ps[ps.length - 1];
+      try {
+        const uu = String(await dp.url());
+        if (/[?&]id=\d+/.test(uu)) break;
+      } catch (e) {}
+    }
+    await page.waitForTimeout(250);
+  }
   const pages = await space.pages();
-  const dp = pages.length > before ? pages[pages.length - 1] : null;
+  dp = pages.length > before ? pages[pages.length - 1] : dp;
   let u = "";
   try { if (dp) u = String(await dp.url()); } catch (e) {}
   const mId = u.match(/[?&]id=(\d+)/);

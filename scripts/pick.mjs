@@ -150,6 +150,38 @@ if (!listViewOk) {
 const launchedFile = launchedListFile(skill_root, account);
 const launched = new Set((readJson(launchedFile, []) || []).map((x) => String(x.product_id || x)));
 
+// 选品广场是无限滚动，默认只渲染 30 行，而且每次重新加载的内容完全不同
+// （实测两次结果零重合），只抓 30 行会经常凑不满 target。
+// 实测合格率约 5%（60 行里只有 3 个过全部规则），所以候选池要铺到 120 行左右。
+async function expandRows() {
+  const need = Math.max(120, target * 16);
+  let last = 0;
+  for (let i = 0; i < 8; i++) {
+    const before = await page.evaluate(() => document.querySelectorAll("tr.aurora-table-row").length);
+    if (before >= need) return before;
+    await page.evaluate(() => {
+      const list = [...document.querySelectorAll("div")].filter((e) => {
+        const st = getComputedStyle(e);
+        return /auto|scroll/.test(st.overflowY) && e.scrollHeight > e.clientHeight + 50;
+      });
+      if (list.length) list.sort((a, b) => b.scrollHeight - a.scrollHeight)[0].scrollTop = 99999;
+    });
+    // 等行数真的变多（最多 5 秒）；不变说明已经到底
+    const t0 = Date.now();
+    let now = before;
+    while (Date.now() - t0 < 5000) {
+      await page.waitForTimeout(400);
+      now = await page.evaluate(() => document.querySelectorAll("tr.aurora-table-row").length);
+      if (now > before) break;
+    }
+    if (now === before) return now;
+    last = now;
+  }
+  return last || (await page.evaluate(() => document.querySelectorAll("tr.aurora-table-row").length));
+}
+const rowsLoaded = listViewOk ? await expandRows() : 0;
+if (rowsLoaded) issues.push({ node: "N1", code: "ROWS_EXPANDED", detail: `滚动加载到 ${rowsLoaded} 行` });
+
 // 抓列表行：先按表头定位列索引，再逐列取值
 let scraped = await page.evaluate(() => {
   const toNum = (s) => {
@@ -192,6 +224,7 @@ let scraped = await page.evaluate(() => {
     const i = idx[k];
     return i !== undefined && cells[i] !== undefined ? cells[i] : cells[fb] || "";
   };
+
 
   const KNOWN_TAG = /^(高结算率|流量扶持|消费券|运费险|包邮|现货|超值购入|全网高佣|秒杀|新品|直扶持|品牌好货|官方立减)$/;
 
@@ -290,6 +323,7 @@ if (!scraped.length) {
 }
 
 // 规则过滤：支持数值区间 + 关键词排除
+// 规则过滤：支持数值区间 + 关键词排除
 const rules = rule.filters || [];
 const exKeywords = [].concat(rule.exclude_keywords || [], rule.exclude_categories || []).filter(Boolean);
 
@@ -327,6 +361,68 @@ if (picked.length < target) {
 // ---- 解析 shortId ----
 // 详情页地址是 merch-promoting?id=<commodity_id>，和 product_id 是两套 ID，列表行 DOM 里也拿不到。
 // 只能在选品广场这一页、行还在 DOM 里的时候点开标题，从新标签页地址栏取，取完立刻关掉。
+// 详情页加车：按钮稳定、没有虚拟列表重挂载问题。
+// 关键是这一步不额外花时间——解 shortId 本来就要打开详情页，顺手点一下就好。
+async function addToCartOnDetail(dp) {
+  // 等按钮出现（详情页通常 1-3 秒），不在详情页上死等固定秒数
+  const t0 = Date.now();
+  let pos = null;
+  while (Date.now() - t0 < 12000) {
+    pos = await dp.evaluate(() => {
+      const cands = [...document.querySelectorAll("button,div,span,a")].filter((e) => {
+        const t = (e.innerText || "").trim();
+        if (!/^(加选品车|加入选品车|已加选品车|已加入选品车)$/.test(t)) return false;
+        const b = e.getBoundingClientRect();
+        return b.width > 2 && b.height > 2;
+      });
+      if (!cands.length) return null;
+      // 叶子节点优先，避免点到包着按钮的外层容器
+      const e = cands.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length)[0];
+      const txt = (e.innerText || "").trim();
+      if (/已加/.test(txt)) return { already: true };
+      e.scrollIntoView({ block: "center" });
+      const b = e.getBoundingClientRect();
+      return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2), text: txt };
+    });
+    if (pos) break;
+    await dp.waitForTimeout(300);
+  }
+  if (!pos) return { ok: false, reason: "button-not-found" };
+  if (pos.already) return { ok: true, reason: "already" };
+
+  await dp.mouse.click(pos.x, pos.y);
+
+  // 验证：按钮变「已加选品车」或出现成功提示；若弹出二次确认，点一次「确定/确认」
+  const t1 = Date.now();
+  let confirmed = false;
+  while (Date.now() - t1 < 6000) {
+    const st = await dp.evaluate(() => {
+      const t = document.body.innerText || "";
+      return { added: /已加选品车|已加入选品车/.test(t), toast: /加选品车成功|已添加该商品|添加成功/.test(t) };
+    });
+    if (st.added) return { ok: true, reason: "button-changed" };
+    if (st.toast) return { ok: true, reason: "toast" };
+    if (!confirmed) {
+      const cpos = await dp.evaluate(() => {
+        const e = [...document.querySelectorAll("button,div,span")].find((x) => {
+          const t = (x.innerText || "").trim();
+          const b = x.getBoundingClientRect();
+          return /^(确定|确认|确认添加)$/.test(t) && b.width > 2 && b.height > 2;
+        });
+        if (!e) return null;
+        const b = e.getBoundingClientRect();
+        return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
+      });
+      if (cpos) {
+        await dp.mouse.click(cpos.x, cpos.y);
+        confirmed = true;
+      }
+    }
+    await dp.waitForTimeout(400);
+  }
+  return { ok: false, reason: "state-not-changed" };
+}
+
 const urlFile = detailUrlsFile(skill_root, date, account);
 const urlMap = readJson(urlFile, {}) || {};
 for (const p of picked) {
@@ -375,6 +471,13 @@ for (const p of picked) {
   if (mId && (!mPid || mPid[1] === pid)) {
     urlMap[pid] = { shortId: mId[1], product_name: p.product_name };
     writeJson(urlFile, urlMap);
+    // 顺路加车：这一步本来就要打开详情页，不额外花时间
+    if (rule.add_to_cart !== false && !p.in_cart && dp && !p.cart_clicked) {
+      const r = await addToCartOnDetail(dp);
+      p.cart_clicked = r.ok;
+      p.cart_via = "detail";
+      if (!r.ok) issues.push({ node: "N1", code: "CART_FAIL", product_id: pid, detail: "detail:" + r.reason });
+    }
   } else {
     issues.push({ node: "N1", code: "NO_SHORTID", product_id: pid, detail: u ? "点开后 URL 未匹配到详情 id" : "未打开新页" });
   }
@@ -382,55 +485,16 @@ for (const p of picked) {
   await page.waitForTimeout(600);
 }
 
-// 加入选品车：必须真实鼠标点击（DOM click 对 React 按钮无效），点完验证按钮变「已加选品车」
-async function clickCart(id) {
-  const rowSel = `tr.aurora-table-row[data-row-key="${id}"]`;
-  const probe = (pid) =>
-    page.evaluate((p) => {
-      const tr = document.querySelector('tr.aurora-table-row[data-row-key="' + p + '"]');
-      if (!tr) return "no-row";
-      if (/已加选品车/.test(tr.innerText || "")) return "already";
-      const btns = [...tr.querySelectorAll("button")].filter((e) => (e.innerText || "").includes("加选品车"));
-      return btns.length ? "need" : "no-btn";
-    }, pid);
-
-  const before = await probe(id);
-  if (before === "already") return { ok: true, reason: "already" };
-  if (before === "no-row") return { ok: false, reason: "row-not-rendered" };
-  if (before === "no-btn") return { ok: false, reason: "button-not-found" };
-
-  // 用选择器点击：ego 会自动把目标滚进视野并在点击前重新解析元素，
-  // 比「先量坐标再点」稳——虚拟表格滚动后行会重挂载，旧坐标会点空。
-  // 只尝试精确匹配「加选品车」的那一个按钮；不要退化成「行内任意 button」，那会点到标题跳详情页。
-  let clicked = false;
-  try {
-    await page.click(`${rowSel} button:has-text("加选品车")`, { timeout: 8000 });
-    clicked = true;
-  } catch (e) {}
-
-  // 点完轮询：行变成「已加选品车」或出现成功提示，都算成功；行被卸载也算（虚拟列表刷新）
-  for (let i = 0; i < 6; i++) {
-    await page.waitForTimeout(1000);
-    const st = await probe(id);
-    if (st === "already") return { ok: true, reason: "clicked" };
-    const toast = await page.evaluate(() =>
-      [...document.querySelectorAll("div,span")].some((e) => /加选品车成功|已添加该商品/.test((e.innerText || "").trim()))
-    );
-    if (toast) return { ok: true, reason: "toast" };
-    if (st === "no-row" && clicked) return { ok: true, reason: "row-unmounted" };
-  }
-  return { ok: false, reason: clicked ? "state-not-changed" : "click-failed" };
-}
-
+// 加车已全部在详情页完成（顺路做，零额外开销）。
+// 选品广场那条路是虚拟列表 + data-high-risk 按钮，实测两账号 0/5，不再重试——重试只是白耗时间。
 if (rule.add_to_cart !== false && picked.length) {
-  for (const p of picked) {
-    if (p.in_cart) {
-      p.cart_clicked = true;
-      continue;
-    }
-    const r = await clickCart(p.product_id);
-    p.cart_clicked = r.ok;
-    if (!r.ok) issues.push({ node: "N1", code: "CART_FAIL", product_id: p.product_id, detail: r.reason });
+  const miss = picked.filter((p) => p.cart_clicked !== true);
+  if (miss.length) {
+    issues.push({
+      node: "N1",
+      code: "CART_FAIL_SUMMARY",
+      detail: `详情页加车未成功 ${miss.length}/${picked.length}：` + miss.map((p) => p.product_id).join(","),
+    });
   }
 }
 

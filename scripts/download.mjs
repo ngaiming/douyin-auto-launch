@@ -279,6 +279,7 @@ if (step === "all" || step === "fetch") {
     // 按批 Promise.all 会被最慢的那一个堵住整批 → 改成 worker 池流水线，一个完成立刻补位。
     // 落盘仍按原始顺位（销量序）编号，保证 01..10 与排名一致，不按完成顺序命名。
     const CONC = Math.max(1, Math.min(16, Number(task.download_concurrency) || 8));
+    const timeoutMs = Math.max(15000, Number(task.download_timeout_ms) || 60000);
     const limit = topN + 4; // 多备几条，防个别失败/去重后凑不满
     const slots = data.items.map((item, idx) => ({ item, idx }));
     const got = [];
@@ -293,13 +294,19 @@ if (step === "all" || step === "fetch") {
         if (cursor >= slots.length) return;
         const slot = slots[cursor++];
         try {
-          const res = await fetch(slot.item.url, { headers: { "user-agent": UA, referer: "https://www.douyin.com/" }, redirect: "follow" });
+          const res = await fetch(slot.item.url, {
+            headers: { "user-agent": UA, referer: "https://www.douyin.com/" },
+            redirect: "follow",
+            // 超过时限还没下完就取消，记为失败往下顺延，不拖住整个流程
+            signal: AbortSignal.timeout(timeoutMs),
+          });
           if (!res.ok) throw new Error("HTTP " + res.status);
           const buf = Buffer.from(await res.arrayBuffer());
           if (buf.length < 10240) throw new Error("too small " + buf.length);
           got.push({ ...slot, buf, hash: crypto.createHash("sha1").update(buf).digest("hex") });
         } catch (e) {
-          got.push({ ...slot, err: String(e.message || e).slice(0, 80) });
+          const msg = String(e.message || e);
+          got.push({ ...slot, err: /abort|timeout/i.test(msg) ? `timeout ${Math.round(timeoutMs / 1000)}s` : msg.slice(0, 80) });
         }
       }
     };

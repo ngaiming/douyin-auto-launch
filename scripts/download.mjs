@@ -54,6 +54,16 @@ if (step === "all" || step === "capture") {
   const { space } = opened;
   let page = opened.page; // 商品详情页指针：每个品会从选品车点开新标签页，然后改指向它
 
+  // 条件等待：轮询直到条件成立，取代固定秒数。返回是否成功。
+  const waitUntil = async (fn, timeoutMs = 15000, interval = 300) => {
+    const t0 = Date.now();
+    while (Date.now() - t0 < timeoutMs) {
+      try { if (await fn()) return true; } catch (e) {}
+      await page.waitForTimeout(interval);
+    }
+    return false;
+  };
+
   const outDir = path.join(state.dir, "materials");
   fs.mkdirSync(outDir, { recursive: true });
   const issues = [];
@@ -122,7 +132,8 @@ if (step === "all" || step === "capture") {
     // 从选品车点商品标题进入详情页：裸拼 URL 只渲染「带货数据」，
     // 带货内容不发 pack_detail；从选品车进入才会渲染带货内容（实测稳定）。
     await page.goto("https://buyin.jinritemai.com/dashboard/merch-picking-cart", { timeout: 70000, waitUntil: "domcontentloaded" });
-    await page.waitForTimeout(8000);
+    // 等选品车表格行渲染出来（原来死等 8 秒）
+    await waitUntil(() => page.evaluate(() => document.querySelectorAll("tr").length > 1), 20000);
     const kw = String(prod.product_name || prod.raw || "").replace(/\s+/g, "").slice(0, 8);
     const cartPos = await page.evaluate((k) => {
       const tr = [...document.querySelectorAll("tr")].find((x) => (x.innerText || "").replace(/\s+/g, "").includes(k));
@@ -139,11 +150,18 @@ if (step === "all" || step === "capture") {
     }
     const beforeTabs = (await space.pages()).length;
     await page.mouse.click(cartPos.x, cartPos.y);
-    await page.waitForTimeout(6000);
-    const tabs = await space.pages();
+    // 等新标签页真的打开且地址栏带上 detail id（原来死等 6 秒）
+    let tabs = await space.pages();
+    const tNew = Date.now();
+    while (tabs.length <= beforeTabs && Date.now() - tNew < 12000) {
+      await page.waitForTimeout(300);
+      tabs = await space.pages();
+    }
     if (tabs.length > beforeTabs) {
       if (page !== opened.page) { try { await page.close(); } catch (e) {} }
       page = tabs[tabs.length - 1]; // 切到新开的详情页
+      // 等详情页带货内容 tab 渲染（原来紧接着还死等一段时间）
+      await waitUntil(() => page.evaluate(() => /带货内容/.test(document.body.innerText || "")), 15000);
     }
     // 关掉之前遗留的详情标签，只留选品车 + 当前详情，避免标签越来越多
     const allTabs = await space.pages();
@@ -185,8 +203,13 @@ if (step === "all" || step === "capture") {
       return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
     }, txt);
 
-    const t1 = await clickByText("带货数据"); if (t1) { await page.mouse.click(t1.x, t1.y); await page.waitForTimeout(3000); }
-    const t2 = await clickByText("带货内容"); if (t2) { await page.mouse.click(t2.x, t2.y); await page.waitForTimeout(5000); }
+    const t1 = await clickByText("带货数据"); if (t1) { await page.mouse.click(t1.x, t1.y); await page.waitForTimeout(600); }
+    const t2 = await clickByText("带货内容");
+    if (t2) {
+      await page.mouse.click(t2.x, t2.y);
+      // 等到 pack_detail 响应落进 __cap（原来死等 5 秒，通常 1-2 秒就到）
+      await waitUntil(() => page.evaluate(() => (window.__cap || []).length > 0), 12000);
+    }
 
     // 默认排序就是销量优先，第一页即最高销量：第一页够 topN 就不翻页
     const meta = await page.evaluate(() => {
@@ -233,11 +256,13 @@ if (step === "all" || step === "capture") {
       return [...seen.values()];
     });
 
-    // 先只读第一页（默认排序即销量最高）；第一页不够 topN 才继续往后翻
+    // 默认排序即销量最高。判断"够不够"时留出去重/失败的缓冲：
+    // 候选里常有内容重复的（hash 去重）和超时失败的，只按 topN 判断会最后凑不满。
     let items = await parseItems();
     let pageNo = 1;
+    const needCandidates = topN + 4; // 缓冲 4 条，覆盖去重与超时损耗
     const maxPage = Math.min(meta.maxPage || 1, 12);
-    while (items.filter((x) => x.url).length < topN && pageNo < maxPage) {
+    while (items.filter((x) => x.url).length < needCandidates && pageNo < maxPage) {
       pageNo++;
       const g = await page.evaluate((n) => {
         const els = [...document.querySelectorAll("li.aurora-pagination-item")].filter((e) => (e.innerText || "").trim() === String(n));
@@ -248,7 +273,9 @@ if (step === "all" || step === "capture") {
       }, pageNo);
       if (!g) break;
       await page.mouse.click(g.x, g.y);
-      await page.waitForTimeout(3000);
+      // 等新页响应：__cap 数量增长或页码高亮变化
+      const capBefore = await page.evaluate(() => (window.__cap || []).length);
+      await waitUntil(() => page.evaluate((n) => (window.__cap || []).length > n, capBefore), 10000);
       items = await parseItems();
     }
 

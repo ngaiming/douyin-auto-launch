@@ -7,6 +7,7 @@ import {
   SKILL_ROOT, DEFAULT_TASK_FILE,
   loadState, markNode, shouldSkip, skipNode, preReview, postReview,
   writeJson, readJson, listParam, titleSafe, finalDigest,
+  launchedListFile, accountMaterialRoot, openSpace,
 } from "./common.mjs";
 
 const taskFile = process.env.DA_TASK || DEFAULT_TASK_FILE;
@@ -61,10 +62,8 @@ if (step === "all" || step === "create") {
     process.exit(1);
   }
 
-  const btask = await globalThis.taskSpace("auto-launch create " + account);
-  let ps = await btask.pages();
-  for (let i = ps.length - 1; i >= 1; i--) { try { await ps[i].close(); } catch (e) {} }
-  const page = ps[0];
+  const opened = await openSpace(task, "auto-launch create");
+  const page = opened.page;
 
   const issues = [];
   let created = 0;
@@ -286,7 +285,7 @@ if (step === "all" || step === "create") {
     console.log("draft " + pid + " " + planName);
 
     // 发布：与草稿同一页面连续执行（step=create 时不发布）
-    const launchedFile = path.join(skill_root, "state", "_launched_products.json");
+    const launchedFile = launchedListFile(skill_root, account);
     const already = new Set((readJson(launchedFile, []) || []).map((x) => String(x.product_id || x)));
     if (step === "all" && !already.has(pid)) {
       preReview(state, "N4", { product_id: pid });

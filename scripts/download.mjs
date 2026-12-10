@@ -8,13 +8,15 @@ import {
   SKILL_ROOT, DEFAULT_TASK_FILE,
   loadState, markNode, shouldSkip, skipNode, preReview, postReview,
   writeJson, readJson, listParam, parseAmount, safeName, dedupeByHash, finalDigest,
+  accountMaterialRoot, openSpace, detailUrlOf, detailUrlsFile,
 } from "./common.mjs";
 
 const taskFile = process.env.DA_TASK || DEFAULT_TASK_FILE;
 const task = JSON.parse(fs.readFileSync(taskFile, "utf8"));
 const { date, account, skill_root = SKILL_ROOT, step = "all" } = task;
 const topN = task.video_top_n || 10;
-const rankBy = task.rank_by || "sales_amount"; // sales_amount | sales | play_count
+// 带货内容列表默认就按本品销量降序，取前 N 直接拿第一页即可
+const rankBy = task.rank_by || "sales"; // sales | sales_amount | play_count
 const skipList = listParam(task, "skip_nodes");
 const dryRun = !!task.dry_run;
 
@@ -48,21 +50,75 @@ if (step === "all" || step === "capture") {
     process.exit(2);
   }
 
-  const btask = await globalThis.taskSpace("auto-launch capture " + account);
-  let ps = await btask.pages();
-  for (let i = ps.length - 1; i >= 1; i--) { try { await ps[i].close(); } catch (e) {} }
-  const page = ps[0];
+  const opened = await openSpace(task, "auto-launch capture");
+  const { space, page } = opened;
 
   const outDir = path.join(state.dir, "materials");
   fs.mkdirSync(outDir, { recursive: true });
   const issues = [];
+
+  // ---- shortId 解析 ----
+  // 详情页地址是 merch-promoting?id=<shortId>，和 product_id 完全是两套 ID。
+  // 用 product_id 拼会打开空页面且不报错，所以这里必须先解析并落盘。
+  const urlFile = detailUrlsFile(skill_root, date, account);
+  const urlMap = readJson(urlFile, {}) || {};
+
+  const needResolve = selected.picked.filter((p) => !urlMap[String(p.product_id)]?.shortId);
+  if (needResolve.length) {
+    // 从选品车列表页点商品标题打开详情页，读地址栏里的 shortId
+    await page.goto("https://buyin.jinritemai.com/dashboard/merch-picking-cart", { timeout: 70000 });
+    await page.waitForTimeout(9000);
+
+    for (const p of needResolve) {
+      const pid = String(p.product_id);
+      const kw = String(p.product_name || p.raw || "").replace(/\s+/g, "").slice(0, 10);
+      const pos = await page.evaluate((k) => {
+        const trs = [...document.querySelectorAll("tr")].filter((tr) => /去带货/.test(tr.innerText || ""));
+        const tr = trs.find((x) => (x.innerText || "").replace(/\s+/g, "").includes(k));
+        if (!tr) return null;
+        const el = [...tr.querySelectorAll("div,span,a")].find((e) => (e.innerText || "").trim().length > 12);
+        if (!el) return null;
+        el.scrollIntoView({ block: "center", inline: "center" });
+        const b = el.getBoundingClientRect();
+        return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
+      }, kw);
+      if (!pos) {
+        issues.push({ node: "N2", product_id: pid, code: "NO_SHORTID", detail: "选品车列表未找到该商品行" });
+        continue;
+      }
+      const before = (await space.pages()).length;
+      await page.mouse.click(pos.x, pos.y);
+      await page.waitForTimeout(3500);
+      const pages = await space.pages();
+      const dp = pages.length > before ? pages[pages.length - 1] : page;
+      let url = "";
+      try { url = String(await dp.url()); } catch (e) {}
+      const m = url.match(/merch-promoting\?id=(\d+)/);
+      if (m) {
+        urlMap[pid] = { shortId: m[1] };
+        writeJson(urlFile, urlMap);
+      } else {
+        issues.push({ node: "N2", product_id: pid, code: "NO_SHORTID", detail: "点击后未拿到 merch-promoting?id= 地址" });
+      }
+      if (dp !== page) { try { await dp.close(); } catch (e) {} }
+      await page.waitForTimeout(800);
+    }
+    console.log("shortId 解析完成 " + Object.keys(urlMap).length + "/" + selected.picked.length);
+  }
 
   for (const prod of selected.picked) {
     const pid = String(prod.product_id);
     const existing = readJson(path.join(outDir, pid + ".json"));
     if (existing?.items?.length >= topN) continue; // 断点续跑
 
-    await page.goto("https://buyin.jinritemai.com/dashboard/merch-picking-library/merch-promoting?id=" + pid);
+    const du = urlMap[pid];
+    if (!du?.shortId) {
+      issues.push({ node: "N2", product_id: pid, code: "NO_SHORTID", detail: "缺少 shortId，已跳过（不能用 product_id 拼详情页 URL）" });
+      console.log("SKIP no-shortid " + pid);
+      continue;
+    }
+
+    await page.goto(detailUrlOf(du.shortId), { timeout: 70000 });
     await page.waitForTimeout(8000);
 
     // 装 hook（导航后）
@@ -100,27 +156,15 @@ if (step === "all" || step === "capture") {
     const t1 = await clickByText("带货数据"); if (t1) { await page.mouse.click(t1.x, t1.y); await page.waitForTimeout(3000); }
     const t2 = await clickByText("带货内容"); if (t2) { await page.mouse.click(t2.x, t2.y); await page.waitForTimeout(5000); }
 
-    // 翻页抓全
+    // 默认排序就是销量优先，第一页即最高销量：第一页够 topN 就不翻页
     const meta = await page.evaluate(() => {
       const m = (document.body.innerText || "").match(/共\s*(\d+)\s*个视频/);
       const pages = [...document.querySelectorAll("li.aurora-pagination-item")].map((e) => parseInt((e.innerText || "").trim(), 10)).filter((n) => !isNaN(n));
       return { total: m ? +m[1] : 0, maxPage: pages.length ? Math.max(...pages) : 1 };
     });
-    for (let p = 2; p <= Math.min(meta.maxPage, 12); p++) {
-      const g = await page.evaluate((n) => {
-        const items = [...document.querySelectorAll("li.aurora-pagination-item")].filter((e) => (e.innerText || "").trim() === String(n));
-        if (!items.length) return null;
-        items[0].scrollIntoView({ block: "center" });
-        const b = items[0].getBoundingClientRect();
-        return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
-      }, p);
-      if (!g) break;
-      await page.mouse.click(g.x, g.y);
-      await page.waitForTimeout(3200);
-    }
 
-    // 解析所有作品
-    const items = await page.evaluate(() => {
+    // 解析已经拦到的所有作品（page 主世界累积）
+    const parseItems = () => page.evaluate(() => {
       const seen = new Map();
       for (const body of (window.__cap || [])) {
         let j; try { j = JSON.parse(body); } catch (e) { continue; }
@@ -157,11 +201,32 @@ if (step === "all" || step === "capture") {
       return [...seen.values()];
     });
 
-    // 排序：销售额降序（主），销量降序（次），播放降序（末）
+    // 先只读第一页（默认排序即销量最高）；第一页不够 topN 才继续往后翻
+    let items = await parseItems();
+    let pageNo = 1;
+    const maxPage = Math.min(meta.maxPage || 1, 12);
+    while (items.filter((x) => x.url).length < topN && pageNo < maxPage) {
+      pageNo++;
+      const g = await page.evaluate((n) => {
+        const els = [...document.querySelectorAll("li.aurora-pagination-item")].filter((e) => (e.innerText || "").trim() === String(n));
+        if (!els.length) return null;
+        els[0].scrollIntoView({ block: "center", inline: "center" });
+        const b = els[0].getBoundingClientRect();
+        return { x: Math.round(b.left + b.width / 2), y: Math.round(b.top + b.height / 2) };
+      }, pageNo);
+      if (!g) break;
+      await page.mouse.click(g.x, g.y);
+      await page.waitForTimeout(3000);
+      items = await parseItems();
+    }
+
+    // 排序：按 rank_by 主键降序，其余键依次做次序
+    const keyOf = (x) =>
+      rankBy === "play_count" ? x.play_count : rankBy === "sales_amount" ? x.sales_amount_num : x.sales_num;
     const sorted = items
       .map((x) => ({ ...x, sales_amount_num: parseAmount(x.sales_amount), sales_num: parseAmount(x.sales) }))
       .filter((x) => x.url)
-      .sort((a, b) => (rankBy === "sales" ? b.sales_num - a.sales_num : b.sales_amount_num - a.sales_amount_num) || b.sales_num - a.sales_num || b.play_count - a.play_count);
+      .sort((a, b) => keyOf(b) - keyOf(a) || b.sales_num - a.sales_num || b.play_count - a.play_count);
 
     if (sorted.length < topN) {
       issues.push({ node: "N2", product_id: pid, code: "INSUFFICIENT_SOURCE", detail: `页面仅 ${sorted.length} 个视频，不足 ${topN}` });
@@ -171,8 +236,10 @@ if (step === "all" || step === "capture") {
     const chosen = sorted.slice(0, Math.max(topN, sorted.length));
     writeJson(path.join(outDir, pid + ".json"), {
       product_id: pid,
+      short_id: du.shortId,
       product_name: prod.product_name || prod.raw || "",
       rank_by: rankBy,
+      page_no: pageNo,
       total_found: sorted.length,
       chosen_count: chosen.length,
       items: chosen.map((x, i) => ({ ...x, rank: i + 1 })),
@@ -195,7 +262,7 @@ if (step === "all" || step === "fetch") {
   const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
   const issues = [];
   let total = 0;
-  const root = task.material_root || "D:/素材";
+  const root = accountMaterialRoot(task);
 
   for (const prod of selected.picked) {
     const pid = String(prod.product_id);
@@ -219,7 +286,12 @@ if (step === "all" || step === "fetch") {
         const hash = crypto.createHash("sha1").update(buf).digest("hex");
         if (okItems.some((x) => x.hash === hash)) continue; // 内容重复跳过（标题相同不算）
         const rank = String(okItems.length + 1).padStart(2, "0");
-        const fileName = `${rank}_销售额${item.sales_amount || "na"}_${safeName(item.author).slice(0, 12)}_${item.content_id}.mp4`;
+        // 文件名前缀跟随实际排序依据，避免「按销量排、却叫销售额」的文不对题
+        const tag =
+          rankBy === "sales_amount" ? "销售额" + (item.sales_amount || "na")
+          : rankBy === "play_count" ? "播放" + (item.play_count || 0)
+          : "销量" + (item.sales || "na");
+        const fileName = `${rank}_${tag}_${safeName(item.author).slice(0, 12)}_${item.content_id}.mp4`;
         const fp = path.join(dir, fileName);
         fs.writeFileSync(fp, buf);
         okItems.push({ ...item, rank: okItems.length + 1, hash, local_path: fp, bytes: buf.length });

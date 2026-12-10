@@ -44,6 +44,43 @@ export function stateDir(root, date, account) {
   return d;
 }
 
+// 账号级隔离目录：跨天共享的数据（已发布清单等）按账号分开存放，账号之间不共享任何记录
+export function accountDir(root, account) {
+  const d = path.join(root, "state", "_accounts", String(account));
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+}
+
+export function launchedListFile(root, account) {
+  return path.join(accountDir(root, account), "launched_products.json");
+}
+
+// ---- 详情页 shortId 映射 ----
+// 详情页 URL 用的是 shortId，不是 product_id；两者完全不同，混用会打开空页面且不报错。
+export const detailUrlOf = (shortId) =>
+  "https://buyin.jinritemai.com/dashboard/merch-picking-library/merch-promoting?id=" + String(shortId);
+
+export function detailUrlsFile(root, date, account) {
+  return path.join(stateDir(root, date, account), "detail-urls.json");
+}
+
+// 账号级素材根目录：未显式给 material_root 时，落到 <素材根>/<account>/，账号之间素材不混放
+export function accountMaterialRoot(task) {
+  if (task.material_root) return task.material_root;
+  return path.join("D:/素材", String(task.account));
+}
+
+// 打开浏览器工作区（支持按账号绑定独立 profile，实现浏览器层隔离）
+export async function openSpace(task, spaceName) {
+  const fn = globalThis.taskSpace;
+  if (!fn) return null;
+  const name = spaceName + " " + String(task.account);
+  const space = task.profile_id ? await fn(name, { profileId: task.profile_id }) : await fn(name);
+  const pages = await space.pages();
+  for (let i = pages.length - 1; i >= 1; i--) { try { await pages[i].close(); } catch (e) {} }
+  return { space, page: pages[0] };
+}
+
 export function readJson(file, fallback = null) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); }
   catch (e) { return fallback; }

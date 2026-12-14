@@ -78,3 +78,9 @@ git clone https://github.com/ngaiming/douyin-auto-launch.git ~/.workbuddy/skills
 ## 许可
 
 仅供个人学习与使用。
+
+---
+
+## 另一个 Skill：guche-video（挂车视频）
+
+`guche-video/` 目录内是电商挂车视频出片 Skill：给产品链接，自动取商品主图，套固定模板生成 5–8 秒竖版展示 MP4（三背景 + 整帧平滑平移 + 品名字幕 + 配乐 + AI 标识）。触发词「挂车视频」。详见 `guche-video/SKILL.md`。
